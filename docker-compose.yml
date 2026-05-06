@@ -1,0 +1,108 @@
+# ======================================================================
+# Stream Processing Mini-Lab - docker-compose
+#
+# Two independent demos in one stack:
+#
+#   Demo A (event pipeline):
+#     producer (FastAPI) --publish--> rabbitmq --consume--> worker (Celery)
+#
+#   Demo B (windowed analytics):
+#     generator (TCP) --socket--> flink-jobmanager + flink-taskmanager
+#
+# Both demos share the same Docker network so students can mix and match.
+# ======================================================================
+
+services:
+
+  # --------------------------------------------------------------------
+  # RabbitMQ: message broker used by Celery (AMQP 0.9.1).
+  # The management UI is exposed on http://localhost:15672 (admin/admin)
+  # so you can watch queues and message rates in real time.
+  # --------------------------------------------------------------------
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"     # AMQP protocol port (used by producer + worker)
+      - "15672:15672"   # Web management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # --------------------------------------------------------------------
+  # Producer: a tiny FastAPI app that turns HTTP requests into Celery
+  # tasks. This is the "edge" of the stream - where events enter.
+  # --------------------------------------------------------------------
+  producer:
+    build: ./producer
+    container_name: producer
+    ports:
+      - "8000:8000"     # Swagger UI at http://localhost:8000/docs
+    environment:
+      RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672//
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # --------------------------------------------------------------------
+  # Worker: a Celery worker that consumes events from RabbitMQ and
+  # processes them asynchronously. Scale with: docker compose up --scale worker=3
+  # --------------------------------------------------------------------
+  worker:
+    build: ./worker
+    environment:
+      RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672//
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # --------------------------------------------------------------------
+  # Flink JobManager: coordinates the Flink cluster. Web UI on :8081.
+  # Bind-mounts ./flink/jobs so you can edit jobs locally and re-submit
+  # without rebuilding the image.
+  # --------------------------------------------------------------------
+  flink-jobmanager:
+    build: ./flink
+    container_name: flink-jobmanager
+    ports:
+      - "8081:8081"     # Flink Web Dashboard
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+    volumes:
+      - ./flink/jobs:/opt/flink/jobs
+
+  # --------------------------------------------------------------------
+  # Flink TaskManager: the worker process that actually runs operators.
+  # numberOfTaskSlots controls how many parallel sub-tasks one TM can run.
+  # --------------------------------------------------------------------
+  flink-taskmanager:
+    build: ./flink
+    command: taskmanager
+    depends_on:
+      - flink-jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+    volumes:
+      - ./flink/jobs:/opt/flink/jobs
+
+  # --------------------------------------------------------------------
+  # Generator: opens a TCP socket on :9999 and emits a line of random
+  # words every second. Flink jobs read from this as their stream source.
+  # --------------------------------------------------------------------
+  generator:
+    build: ./generator
+    container_name: generator
+    # No host port mapping: Flink reaches it via the internal DNS name
+    # "generator" on port 9999. Uncomment below if you want to peek
+    # locally with: nc localhost 9999
+    # ports:
+    #   - "9999:9999"
