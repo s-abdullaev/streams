@@ -1,65 +1,133 @@
 """
-Producer: a thin FastAPI HTTP layer that turns incoming requests
-into Celery tasks published to RabbitMQ.
+Producer: a FastAPI HTTP front-end that demonstrates four different
+streaming patterns through four endpoints.
 
-Why this matters in stream processing:
-  - The producer is decoupled from the consumer: it just hands the
-    event to the broker and returns immediately. This is the core of
-    asynchronous, event-driven architectures.
-  - Backpressure is absorbed by the queue: even if workers are slow
-    or temporarily down, events are not lost - they wait in RabbitMQ.
+  POST /rabbitmq/direct  - publish a Celery task to the default queue.
+                           Exactly ONE worker (round-robin) handles it.
+  POST /rabbitmq/fanout  - publish a Celery task to a fanout exchange.
+                           ALL connected workers handle their own copy.
+  POST /kafka/flink      - publish a click event to Kafka. A Flink job
+                           windows it and counts clicks per minute.
+  POST /kafka/spark      - publish a click event to Kafka. A Spark
+                           Structured Streaming job does the same.
+
+The producer doesn't import any worker code: tasks are sent by name,
+events to Kafka are just JSON bytes. This keeps services loosely
+coupled - the standard pattern for stream processing topologies.
 """
 
+import json
 import os
-from typing import Literal
 
 from celery import Celery
 from fastapi import FastAPI
+from kafka import KafkaProducer
+from kombu import Exchange, Queue
+from kombu.common import Broadcast
 from pydantic import BaseModel
 
-# RabbitMQ connection URL (AMQP). The hostname "rabbitmq" is the
-# Docker Compose service name and resolves on the internal network.
 BROKER_URL = os.environ.get(
     "RABBITMQ_URL",
     "amqp://admin:admin@rabbitmq:5672//",
 )
+KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 
-# We construct a Celery client here. Note: the producer doesn't
-# define any tasks - it only *sends* them by name. The actual task
-# code lives in the worker container.
+# Celery client. We declare the same queue topology as the worker so
+# that `send_task(queue="broadcast_tasks")` knows to publish to a
+# fanout exchange rather than a direct queue.
 celery_client = Celery("producer", broker=BROKER_URL)
+celery_client.conf.task_queues = (
+    Queue("celery", Exchange("celery"), routing_key="celery"),
+    Broadcast("broadcast_tasks"),
+)
+
+# Lazy Kafka producer: Kafka may take a few seconds to be ready when
+# the stack first starts, so we don't connect at import time.
+_kafka: KafkaProducer | None = None
+
+
+def kafka() -> KafkaProducer:
+    global _kafka
+    if _kafka is None:
+        _kafka = KafkaProducer(
+            bootstrap_servers=KAFKA_BOOTSTRAP,
+            value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+            linger_ms=0,
+        )
+    return _kafka
+
 
 app = FastAPI(
     title="Stream Producer",
-    description="HTTP front door that publishes events onto RabbitMQ.",
+    description="HTTP front door for four streaming patterns.",
 )
 
 
-class Event(BaseModel):
-    """Schema for events accepted at the HTTP edge.
+class Click(BaseModel):
+    """Minimal payload: a click event, optionally tagged with a user.
 
-    Keep it simple: a type tag + an arbitrary payload.
+    The whole point of the lab is to count clicks - the schema doesn't
+    need to be richer than that.
     """
-    type: Literal["click", "purchase", "view"]
-    user_id: str
-    payload: dict = {}
+    user_id: str = "anon"
 
 
 @app.get("/")
 def health():
-    return {"status": "ok", "broker": BROKER_URL}
+    return {"status": "ok"}
 
 
-@app.post("/event")
-def publish_event(event: Event):
-    """Publish a single event to RabbitMQ as a Celery task.
+@app.post("/rabbitmq/direct")
+def rabbitmq_direct(click: Click):
+    """Direct queue: exactly one worker (round-robin) handles each task.
 
-    `send_task` is used (rather than calling a function) because the
-    producer doesn't import the worker's code. It only knows the
-    *name* of the remote task. This keeps services loosely coupled.
+    This is RabbitMQ's default behavior for a named queue: many
+    consumers, but each message is delivered to ONE of them. Scale
+    workers and you get horizontal load balancing for free.
     """
     async_result = celery_client.send_task(
-        "tasks.process_event",
-        args=[event.model_dump()],
+        "tasks.process_direct",
+        args=[click.model_dump()],
+        queue="celery",
     )
-    return {"status": "queued", "task_id": async_result.id}
+    return {"status": "queued", "pattern": "direct", "task_id": async_result.id}
+
+
+@app.post("/rabbitmq/fanout")
+def rabbitmq_fanout(click: Click):
+    """Fanout exchange: every worker gets its OWN copy of the task.
+
+    Each worker auto-creates a unique queue bound to the same fanout
+    exchange. RabbitMQ replicates the message to all bound queues.
+    Useful for cache invalidation, broadcast notifications, or
+    side-effects that every node must run.
+    """
+    async_result = celery_client.send_task(
+        "tasks.process_fanout",
+        args=[click.model_dump()],
+        queue="broadcast_tasks",
+    )
+    return {"status": "broadcast", "pattern": "fanout", "task_id": async_result.id}
+
+
+@app.post("/kafka/flink")
+def kafka_flink(click: Click):
+    """Publish to Kafka topic 'clicks-flink'. A Flink job consumes the
+    topic and emits a sliding 1-minute count of clicks.
+
+    Kafka is a log: the producer just appends to it. The Flink
+    consumer keeps its own offset and processes records at its own
+    pace - producer and consumer don't have to be online together.
+    """
+    kafka().send("clicks-flink", value=click.model_dump())
+    return {"status": "published", "topic": "clicks-flink"}
+
+
+@app.post("/kafka/spark")
+def kafka_spark(click: Click):
+    """Publish to Kafka topic 'clicks-spark'. A Spark Structured
+    Streaming job consumes the topic and emits a 1-minute window
+    count of clicks.
+    """
+    kafka().send("clicks-spark", value=click.model_dump())
+    return {"status": "published", "topic": "clicks-spark"}

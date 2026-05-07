@@ -1,195 +1,123 @@
 # Stream Processing Mini-Lab
 
-A tiny, hands-on sandbox for learning the core ideas of stream processing.
-Two independent demos live in one `docker-compose` stack:
+One FastAPI producer, four endpoints — each demonstrates a different
+streaming pattern across two broker styles (queue vs log) and four
+consumers.
 
-| Demo | Stack | Concept |
-| --- | --- | --- |
-| **A. Event pipeline** | FastAPI -> RabbitMQ -> Celery | Producer/consumer, async processing, broker-buffered backpressure |
-| **B. Windowed analytics** | Generator -> Flink (PyFlink) | Stateful streaming, keyed aggregations, time windows |
-
-The project is intentionally minimal: a handful of files, no databases,
-no UI - just enough code to make the moving parts visible.
-
----
-
-## Architecture
+| Endpoint | Broker | Consumer | Pattern |
+| --- | --- | --- | --- |
+| `POST /rabbitmq/direct` | RabbitMQ direct queue | Celery worker | 1-of-N (load balancing) |
+| `POST /rabbitmq/fanout` | RabbitMQ fanout exchange | Celery worker | broadcast (every replica gets a copy) |
+| `POST /kafka/flink` | Kafka topic `clicks-flink` | Flink job | sliding 1-min window count |
+| `POST /kafka/spark` | Kafka topic `clicks-spark` | Spark Structured Streaming | sliding 1-min window count |
 
 ```
-                                 Demo A
-   curl / Swagger UI                                 docker logs -f worker
-          |                                                ^
-          v                                                |
-  +---------------+    AMQP    +-----------+   AMQP   +--------+
-  | producer      |  -------> | rabbitmq  |  -----> | worker |
-  | (FastAPI :8000)|           | (mgmt UI  |          | (Celery)|
-  +---------------+           |  :15672)  |          +--------+
-                              +-----------+
-
-                                 Demo B
-   docker compose exec flink-jobmanager flink run -py ...
-                              |
-                              v
-  +-----------+  TCP :9999  +------------------+   submit   +---------------+
-  | generator | ----------> | flink-jobmanager | <--------> | flink-task-   |
-  | (sockets) |             |   (UI :8081)     |            |   manager     |
-  +-----------+             +------------------+            +---------------+
+                              FastAPI producer (:8000)
+       +-------------------------------+-------------------------------+
+       v                       v                       v               v
+   /rabbitmq/direct      /rabbitmq/fanout       /kafka/flink      /kafka/spark
+       |                       |                       |               |
+   RabbitMQ              RabbitMQ                Kafka topic       Kafka topic
+   default queue         fanout exchange         clicks-flink      clicks-spark
+       |                  |     |     |                |               |
+   Celery worker     worker worker worker          Flink job      Spark job
+   (1-of-N)          (each gets a copy)         (1-min window) (1-min window)
 ```
-
----
-
-## Prerequisites
-
-- Docker Desktop, or Docker Engine + Docker Compose v2
-- ~2 GB free RAM (Flink is the heaviest piece)
-
-No local Python install is needed - every service runs inside a
-container, with dependencies installed into a `uv`-managed virtual
-environment at build time.
 
 ---
 
 ## Quick start
 
-From this directory:
-
 ```bash
-# Build and start every service in the background.
 docker compose up -d --build
-
-# Watch the logs of any service.
-docker compose logs -f worker
-docker compose logs -f producer
-docker compose logs -f flink-taskmanager
 ```
 
-Useful URLs once the stack is up:
-
-| URL | What it is |
+| URL | What |
 | --- | --- |
-| http://localhost:8000/docs | FastAPI Swagger UI (producer) |
-| http://localhost:15672 | RabbitMQ management UI (`admin` / `admin`) |
-| http://localhost:8081 | Flink Web Dashboard |
+| http://localhost:8000/docs | FastAPI Swagger UI |
+| http://localhost:15672 | RabbitMQ UI (`admin` / `admin`) |
+| http://localhost:8081 | Flink dashboard |
+| http://localhost:8082 | Spark master UI |
 
-Stop everything when you're done:
-
-```bash
-docker compose down
-```
+Stop: `docker compose down`.
 
 ---
 
-## Demo A - FastAPI -> RabbitMQ -> Celery
+## 1. RabbitMQ direct — load balancing
 
-**Goal:** see how an HTTP request becomes an asynchronous task that a
-worker picks up from a broker.
+Each message goes to *one* worker (round-robin).
 
-1. **Open the Swagger UI** at http://localhost:8000/docs and try the
-   `POST /event` endpoint, or use curl:
+```bash
+docker compose up -d --scale worker=2
+docker compose logs -f worker
 
-   ```bash
-   curl -X POST http://localhost:8000/event \
-        -H "Content-Type: application/json" \
-        -d '{"type":"click","user_id":"alice","payload":{"button":"buy"}}'
-   ```
+curl -X POST http://localhost:8000/rabbitmq/direct \
+     -H "Content-Type: application/json" -d '{"user_id":"alice"}'
+```
 
-2. **Watch the worker process the message:**
+Fire several requests; the per-worker counter advances on a different
+replica each time.
 
-   ```bash
-   docker compose logs -f worker
-   ```
+## 2. RabbitMQ fanout — broadcast
 
-   You should see lines like:
+A single publish reaches *every* connected worker.
 
-   ```
-   [worker] processed     click for user=alice | running totals: {'click': 1}
-   ```
+```bash
+curl -X POST http://localhost:8000/rabbitmq/fanout \
+     -H "Content-Type: application/json" -d '{"user_id":"alice"}'
+```
 
-3. **Inspect the broker** at http://localhost:15672 - look at the
-   `Queues` tab to see message rates climb when you fire requests.
+The same click appears in BOTH workers' logs.
 
-4. **Scale workers horizontally** to see load distribution:
+## 3. Kafka + Flink — 1-minute sliding window
 
-   ```bash
-   docker compose up -d --scale worker=3
-   ```
+```bash
+docker compose exec flink-jobmanager \
+    flink run -py /opt/flink/jobs/click_count.py
+```
 
-   Now publish many events in a loop:
+In another terminal, send clicks to `/kafka/flink`. Every 10 s the
+job emits the count over the trailing minute (visible in the
+attached terminal or `docker compose logs -f flink-taskmanager`).
 
-   ```bash
-   for i in $(seq 1 50); do
-     curl -s -X POST http://localhost:8000/event \
-       -H "Content-Type: application/json" \
-       -d "{\"type\":\"click\",\"user_id\":\"u$i\"}" >/dev/null
-   done
-   docker compose logs --tail=50 worker
-   ```
+Cancel from http://localhost:8081 or `flink cancel <JobID>`.
 
-   Different worker replicas will each show a slice of the events,
-   illustrating how a queue-based stream parallelises naturally.
+## 4. Kafka + Spark — 1-minute window
 
-5. **Demonstrate buffering / backpressure** - stop the worker, send
-   events, then start it again:
+```bash
+docker compose exec spark-master spark-submit \
+    --master spark://spark-master:7077 \
+    --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 \
+    /opt/spark-jobs/click_count.py
+```
 
-   ```bash
-   docker compose stop worker
-   curl -X POST http://localhost:8000/event \
-        -H "Content-Type: application/json" \
-        -d '{"type":"purchase","user_id":"bob"}'
-   # The producer still returns 200 - RabbitMQ holds the message.
-   docker compose start worker
-   # Watch logs: the queued messages are processed on startup.
-   ```
+First run downloads the Kafka connector (~50 MB, cached in the
+`spark-ivy` volume). Send clicks to `/kafka/spark`; Spark prints a
+fresh window table every 10 s.
+
+**Spark vs Flink for this job?** Both are typical choices. Spark
+Structured Streaming is the natural pick when you already use Spark
+for batch ETL; Flink wins when you need sub-second latency or true
+event-at-a-time processing.
 
 ---
 
-## Demo B - Windowed analytics with Flink
+## Standalone pika scripts
 
-**Goal:** see how a stream operator maintains state and emits
-aggregated results over time windows.
-
-The `generator` service emits a line of three random words on a TCP
-socket every second. Two PyFlink jobs read that socket and aggregate.
-
-### B.1 Stateless running word count
+`pika_demo/` is the simplest possible RabbitMQ producer/consumer —
+no Celery, no FastAPI. Talks to the dockerized broker on
+`localhost:5672`.
 
 ```bash
-docker compose exec flink-jobmanager \
-    flink run -py /opt/flink/jobs/word_count.py
+cd pika_demo
+pip install -r requirements.txt
+
+python consumer.py                       # one terminal
+python producer.py "first message"       # another terminal
 ```
 
-The command stays attached and prints a fresh `(word, total)` line
-every time a record arrives. Press `Ctrl-C` to detach (the job keeps
-running on the cluster - cancel it from the Flink UI at
-http://localhost:8081 when you are done).
-
-Alternatively, view the output via the TaskManager log:
-
-```bash
-docker compose logs -f flink-taskmanager
-```
-
-### B.2 Tumbling 5-second window
-
-```bash
-docker compose exec flink-jobmanager \
-    flink run -py /opt/flink/jobs/tumbling_window.py
-```
-
-This job emits one line per word per *5-second* window - so the
-output arrives in bursts every five seconds rather than continuously.
-Compare side-by-side with the running count to feel the difference
-between **continuous state** and **windowed state**.
-
-### Cancel a running Flink job
-
-From the Flink dashboard at http://localhost:8081 -> *Running Jobs*
--> select the job -> *Cancel Job*, or from the CLI:
-
-```bash
-docker compose exec flink-jobmanager flink list                # find the JobID
-docker compose exec flink-jobmanager flink cancel <JobID>
-```
+Run several `consumer.py` instances at once to see round-robin
+delivery between them.
 
 ---
 
@@ -197,68 +125,30 @@ docker compose exec flink-jobmanager flink cancel <JobID>
 
 ```
 streams/
-├── docker-compose.yml         # one stack, both demos
-├── README.md                  # this file
-├── producer/                  # FastAPI HTTP edge (Demo A)
-│   ├── Dockerfile             # python:3.11-slim + uv venv
-│   ├── requirements.txt
-│   └── app.py
-├── worker/                    # Celery worker (Demo A)
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── tasks.py
-├── flink/                     # Apache Flink + PyFlink (Demo B)
-│   ├── Dockerfile             # flink:1.18 + uv venv with apache-flink
-│   └── jobs/
-│       ├── word_count.py      # stateless running count
-│       └── tumbling_window.py # 5-second tumbling window
-└── generator/                 # TCP source for Flink (Demo B)
-    ├── Dockerfile
-    └── socket_generator.py
+├── docker-compose.yml
+├── producer/        # FastAPI, 4 endpoints
+├── worker/          # Celery worker (direct + fanout)
+├── flink/           # PyFlink job + Dockerfile (bakes in Kafka connector)
+├── spark/           # Spark Structured Streaming job
+└── pika_demo/       # standalone pika scripts (run on host)
 ```
-
-All Python services use `uv` to provision a virtual environment
-inside the container (`/opt/venv` for app services, `/opt/pyflink-venv`
-for the Flink image). This keeps installs fast and reproducible and
-mirrors the pattern students would use on their own machines.
-
----
-
-## Concepts cheat sheet
-
-| Concept | Where to look |
-| --- | --- |
-| Producer/consumer | `producer/app.py` + `worker/tasks.py` |
-| Message broker as a buffer | RabbitMQ UI Queues tab during Demo A.5 |
-| At-least-once delivery | Stop a worker mid-task, restart it - message is redelivered |
-| Horizontal scaling | `docker compose up --scale worker=3` |
-| Source -> transform -> sink | `flink/jobs/word_count.py` |
-| Keyed state aggregation | `key_by(...).sum(1)` |
-| Tumbling time window | `flink/jobs/tumbling_window.py` |
-| Continuous vs windowed output | Compare logs of B.1 vs B.2 |
 
 ---
 
 ## Troubleshooting
 
-- **`producer` returns 5xx on first request:** the broker takes a few
-  seconds to be healthy on first boot. The compose `depends_on`
-  health check usually handles this; retry once.
-- **Flink job exits immediately:** make sure the `generator` container
-  is up (`docker compose ps generator`). The job opens a TCP client
-  to it on `generator:9999` and fails fast if it cannot connect.
-- **`flink run` says `No module named pyflink`:** rebuild the Flink
-  image with `docker compose build flink-jobmanager flink-taskmanager`
-  - this populates the `uv`-managed venv at `/opt/pyflink-venv`.
-- **Windows / Docker Desktop:** if a build is slow because of the
-  `G:\My Drive` mount, try moving the project to a local path under
-  your user directory.
+- **First `/kafka/*` request errors:** Kafka is still starting; wait
+  ~10 s or `docker compose restart producer`.
+- **`flink run -py ...` fails with `NoSuchFileException`:** the Google
+  Drive bind mount confuses PyFlink's staging step. Workaround:
+  `docker compose exec flink-jobmanager bash -c "cp /opt/flink/jobs/click_count.py /tmp/job.py && flink run -py /tmp/job.py"`.
+- **`spark-submit` slow on first run:** downloading the Kafka
+  connector. Subsequent runs hit the cached volume.
 
 ---
 
 ## Cleanup
 
 ```bash
-docker compose down -v          # remove containers + named volumes
-docker image prune -f           # optional: drop dangling images
+docker compose down -v
 ```

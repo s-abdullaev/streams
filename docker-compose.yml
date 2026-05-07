@@ -1,29 +1,30 @@
 # ======================================================================
 # Stream Processing Mini-Lab - docker-compose
 #
-# Two independent demos in one stack:
+# One FastAPI producer with four endpoints, each demonstrating a
+# different streaming pattern:
 #
-#   Demo A (event pipeline):
-#     producer (FastAPI) --publish--> rabbitmq --consume--> worker (Celery)
-#
-#   Demo B (windowed analytics):
-#     generator (TCP) --socket--> flink-jobmanager + flink-taskmanager
-#
-# Both demos share the same Docker network so students can mix and match.
+#   POST /rabbitmq/direct  -> RabbitMQ direct queue -> 1 of N Celery
+#                             workers picks it up (load balancing)
+#   POST /rabbitmq/fanout  -> RabbitMQ fanout exchange -> ALL N Celery
+#                             workers receive it (broadcast)
+#   POST /kafka/flink      -> Kafka topic 'clicks-flink' -> Flink job
+#                             (1-min sliding-window count)
+#   POST /kafka/spark      -> Kafka topic 'clicks-spark' -> Spark
+#                             Structured Streaming (1-min window count)
 # ======================================================================
 
 services:
 
   # --------------------------------------------------------------------
-  # RabbitMQ: message broker used by Celery (AMQP 0.9.1).
-  # The management UI is exposed on http://localhost:15672 (admin/admin)
-  # so you can watch queues and message rates in real time.
+  # RabbitMQ: classic queue-based broker. Backs the Celery direct +
+  # fanout demos. Management UI on :15672 (admin/admin).
   # --------------------------------------------------------------------
   rabbitmq:
     image: rabbitmq:3.13-management
     container_name: rabbitmq
     ports:
-      - "5672:5672"     # AMQP protocol port (used by producer + worker)
+      - "5672:5672"     # AMQP protocol port
       - "15672:15672"   # Web management UI
     environment:
       RABBITMQ_DEFAULT_USER: admin
@@ -35,36 +36,68 @@ services:
       retries: 10
 
   # --------------------------------------------------------------------
-  # Producer: a tiny FastAPI app that turns HTTP requests into Celery
-  # tasks. This is the "edge" of the stream - where events enter.
+  # Kafka: log-based streaming broker. Backs the Flink + Spark demos.
+  # Single-node KRaft mode (no Zookeeper) keeps the lab footprint small.
+  # Topics are auto-created on first publish.
+  # --------------------------------------------------------------------
+  kafka:
+    image: bitnami/kafka:3.7
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_CFG_NODE_ID: "0"
+      KAFKA_CFG_PROCESS_ROLES: "controller,broker"
+      KAFKA_CFG_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_CFG_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "0@kafka:9093"
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/bitnami/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  # --------------------------------------------------------------------
+  # Producer: FastAPI with the four endpoints above. Swagger UI at
+  # http://localhost:8000/docs lets you fire requests interactively.
   # --------------------------------------------------------------------
   producer:
     build: ./producer
     container_name: producer
     ports:
-      - "8000:8000"     # Swagger UI at http://localhost:8000/docs
+      - "8000:8000"
     environment:
       RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672//
+      KAFKA_BOOTSTRAP: kafka:9092
     depends_on:
       rabbitmq:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
 
   # --------------------------------------------------------------------
-  # Worker: a Celery worker that consumes events from RabbitMQ and
-  # processes them asynchronously. Scale with: docker compose up --scale worker=3
+  # Celery worker: consumes from BOTH the direct queue ('celery') and a
+  # fanout-bound queue ('broadcast_tasks'). Scale with:
+  #   docker compose up -d --scale worker=2
+  # to see direct = round-robin, fanout = every replica gets a copy.
   # --------------------------------------------------------------------
   worker:
     build: ./worker
     environment:
       RABBITMQ_URL: amqp://admin:admin@rabbitmq:5672//
+    command: ["celery", "-A", "tasks", "worker", "--loglevel=INFO", "-Q", "celery,broadcast_tasks", "--concurrency=1"]
     depends_on:
       rabbitmq:
         condition: service_healthy
 
   # --------------------------------------------------------------------
   # Flink JobManager: coordinates the Flink cluster. Web UI on :8081.
-  # Bind-mounts ./flink/jobs so you can edit jobs locally and re-submit
-  # without rebuilding the image.
+  # The Dockerfile bakes in the Kafka connector JAR so jobs can read
+  # from Kafka without extra setup. ./flink/jobs is bind-mounted.
   # --------------------------------------------------------------------
   flink-jobmanager:
     build: ./flink
@@ -77,10 +110,12 @@ services:
         jobmanager.rpc.address: flink-jobmanager
     volumes:
       - ./flink/jobs:/opt/flink/jobs
+    depends_on:
+      kafka:
+        condition: service_healthy
 
   # --------------------------------------------------------------------
-  # Flink TaskManager: the worker process that actually runs operators.
-  # numberOfTaskSlots controls how many parallel sub-tasks one TM can run.
+  # Flink TaskManager: runs the actual streaming operators.
   # --------------------------------------------------------------------
   flink-taskmanager:
     build: ./flink
@@ -95,14 +130,43 @@ services:
       - ./flink/jobs:/opt/flink/jobs
 
   # --------------------------------------------------------------------
-  # Generator: opens a TCP socket on :9999 and emits a line of random
-  # words every second. Flink jobs read from this as their stream source.
+  # Spark Master: coordinates the Spark cluster. Web UI on :8082 (we
+  # remap from the in-container default 8080 to avoid clashing with
+  # other tools). spark-submit targets spark://spark-master:7077.
+  # ./spark/jobs is bind-mounted so you can edit jobs in your IDE and
+  # re-submit without rebuilding.
   # --------------------------------------------------------------------
-  generator:
-    build: ./generator
-    container_name: generator
-    # No host port mapping: Flink reaches it via the internal DNS name
-    # "generator" on port 9999. Uncomment below if you want to peek
-    # locally with: nc localhost 9999
-    # ports:
-    #   - "9999:9999"
+  spark-master:
+    image: apache/spark:3.5.3-python3
+    container_name: spark-master
+    ports:
+      - "8082:8080"     # Spark Master Web UI
+      - "7077:7077"     # Spark master RPC (cluster manager)
+    entrypoint: ["/opt/spark/bin/spark-class"]
+    command: ["org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    volumes:
+      - ./spark/jobs:/opt/spark-jobs
+      - spark-ivy:/opt/.ivy2
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # --------------------------------------------------------------------
+  # Spark Worker: the executor host. Connects to the master and runs
+  # the actual streaming tasks. Scale with:
+  #   docker compose up -d --scale spark-worker=2
+  # --------------------------------------------------------------------
+  spark-worker:
+    image: apache/spark:3.5.3-python3
+    depends_on:
+      - spark-master
+    entrypoint: ["/opt/spark/bin/spark-class"]
+    command: ["org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    volumes:
+      - ./spark/jobs:/opt/spark-jobs
+      - spark-ivy:/opt/.ivy2
+
+volumes:
+  # Cache for Spark's --packages downloads (Kafka connector JARs).
+  # Without this, every job submission re-downloads from Maven Central.
+  spark-ivy:

@@ -1,55 +1,71 @@
 """
-Worker: a Celery process that consumes events from RabbitMQ and
-processes them one at a time (per worker process).
+Worker: a Celery process that handles two task types, each
+illustrating a different RabbitMQ delivery pattern.
 
-Concepts illustrated:
-  - At-least-once delivery: tasks are acked only after they finish,
-    so a crash mid-task means RabbitMQ will redeliver to another worker.
-  - Horizontal scaling: launch multiple worker containers to share load.
-    Try:  docker compose up -d --scale worker=3
-  - In-memory aggregation: we keep a tiny per-process counter so the
-    log clearly shows the running total. Note: this state is local to
-    one worker - real systems push aggregations to a store like Redis.
+  tasks.process_direct  - bound to the 'celery' direct queue.
+                          ONE worker (round-robin) runs each task.
+
+  tasks.process_fanout  - bound to a fanout exchange. Each worker
+                          auto-creates a unique queue bound to the
+                          exchange, so EVERY worker runs the task.
+
+In both cases the work is trivial: bump an in-memory counter and
+log it. With multiple workers ('docker compose up --scale worker=2')
+you can see the difference clearly:
+
+  - direct  -> the counter advances on a different replica each call
+  - fanout  -> the counter advances on EVERY replica simultaneously
 """
 
 import os
-from collections import Counter
 
 from celery import Celery
+from kombu import Exchange, Queue
+from kombu.common import Broadcast
 
 BROKER_URL = os.environ.get(
     "RABBITMQ_URL",
     "amqp://admin:admin@rabbitmq:5672//",
 )
 
-# The Celery application instance. The first arg is the module name
-# used as the default task namespace. We disable result storage
-# because we don't need to fetch return values back at the producer.
 app = Celery("worker", broker=BROKER_URL, backend=None)
 
-# Per-worker-process running counter of events by type. Resets when
-# the worker restarts. Good enough for a teaching demo.
-event_counts: Counter = Counter()
+# Two queues:
+#   - "celery" is the default direct queue (1-of-N delivery)
+#   - Broadcast("broadcast_tasks") is fanout: each worker auto-creates
+#     a unique queue bound to the same exchange, so every worker gets
+#     a copy of every message
+app.conf.task_queues = (
+    Queue("celery", Exchange("celery"), routing_key="celery"),
+    Broadcast("broadcast_tasks"),
+)
+
+# Per-worker-process click counter. Survives between tasks but resets
+# when the worker restarts. Real systems would push to Redis / a DB.
+click_count = 0
 
 
-@app.task(name="tasks.process_event")
-def process_event(event: dict) -> dict:
-    """Handle a single event from the stream.
-
-    In a real pipeline this might:
-      - validate / enrich the payload (e.g., look up user attributes)
-      - write to a data warehouse or feature store
-      - emit derived events to another queue
-      - trigger a downstream side effect (email, push notification, ...)
-    """
-    event_type = event.get("type", "unknown")
-    event_counts[event_type] += 1
-
-    # Print is fine for a demo - Celery captures stdout and routes it
-    # to the container logs. Watch with: docker compose logs -f worker
+@app.task(name="tasks.process_direct")
+def process_direct(click: dict) -> dict:
+    """Handle a click delivered via the direct queue."""
+    global click_count
+    click_count += 1
     print(
-        f"[worker] processed {event_type:>9} for user={event.get('user_id')} "
-        f"| running totals: {dict(event_counts)}",
+        f"[direct] user={click.get('user_id'):<10} "
+        f"clicks-on-this-worker={click_count}",
         flush=True,
     )
-    return {"ok": True, "type": event_type}
+    return {"count": click_count}
+
+
+@app.task(name="tasks.process_fanout")
+def process_fanout(click: dict) -> dict:
+    """Handle a click delivered via the fanout exchange."""
+    global click_count
+    click_count += 1
+    print(
+        f"[fanout] user={click.get('user_id'):<10} "
+        f"clicks-on-this-worker={click_count}",
+        flush=True,
+    )
+    return {"count": click_count}
