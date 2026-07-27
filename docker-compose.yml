@@ -41,7 +41,7 @@ services:
   # Topics are auto-created on first publish.
   # --------------------------------------------------------------------
   kafka:
-    image: bitnami/kafka:3.7
+    image: soldevelo/kafka:3.7
     container_name: kafka
     ports:
       - "9092:9092"
